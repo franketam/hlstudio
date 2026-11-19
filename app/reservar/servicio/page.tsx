@@ -2,6 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { ProgressIndicator } from "@/components/reservar/ProgressIndicator";
 import { ResumenReserva } from "@/components/reservar/ResumenReserva";
+import { ServicioIcono } from "@/components/brand/ServicioIcono";
 import {
   getBarberoPublico,
   listServiciosConPrecioPorBarbero,
@@ -71,15 +72,18 @@ export default async function ReservarPaso2Page({
                   pathname: "/reservar/dia",
                   query: { barbero: barbero, servicio: s.id },
                 }}
-                className="flex items-center justify-between gap-4 rounded-md border border-border bg-card p-4 transition-colors hover:border-foreground/40 hover:bg-accent"
+                className="flex items-center gap-4 rounded-md border border-border bg-card p-4 transition-colors hover:border-foreground/40 hover:bg-accent"
               >
-                <div className="min-w-0">
+                <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-md border border-border bg-background">
+                  <ServicioIcono nombre={s.nombre} size={44} />
+                </div>
+                <div className="min-w-0 flex-1">
                   <p className="font-display text-xl">{s.nombre}</p>
                   <p className="mt-0.5 text-sm text-muted-foreground">
                     {formatDuracion(s.duracionMin)}
                   </p>
                 </div>
-                <div className="numeral text-right text-base font-medium">
+                <div className="numeral shrink-0 text-right text-base font-medium">
                   {formatPrecioARS(s.precio)}
                 </div>
               </Link>
