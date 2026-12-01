@@ -4,6 +4,7 @@ import {
   useMultiFileAuthState,
   Browsers,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   areJidsSameUser,
   jidDecode,
   isJidGroup,
@@ -160,6 +161,17 @@ const STATUS_NAMES = [
   "PLAYED",
 ] as const;
 
+type WaVersion = [number, number, number];
+
+function compareWaVersion(a: WaVersion, b: WaVersion): number {
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+}
+
+function fetchErrorMessage(err: unknown): string {
+  if (err && typeof err === "object" && "message" in err) return String(err.message);
+  return String(err);
+}
+
 function statusName(status: number | null | undefined): string {
   if (typeof status !== "number") return String(status);
   return STATUS_NAMES[status] ?? String(status);
@@ -192,6 +204,11 @@ export class WhatsAppBot {
     MSG_RETRY_TTL_MS,
     MSG_RETRY_MAX_ENTRIES
   );
+
+  // Última versión de WA resuelta con éxito. Si en un reintento fallan los dos
+  // fetch, seguimos con esta en vez de caer al default hardcodeado de Baileys
+  // (que es justo la que da 405).
+  private lastWaVersion: WaVersion | undefined;
 
   // JIDs de la propia cuenta (teléfono + LID). Los mensajes que llegan desde
   // acá son el eco multi-dispositivo de los chats que Hugo maneja a mano: el
@@ -297,19 +314,16 @@ export class WhatsAppBot {
     // `connection: "open"`.
     this.rememberSelfJids(state.creds.me?.id, state.creds.me?.lid);
 
-    // La versión de WhatsApp Web cambia seguido; si Baileys usa la hardcoded
-    // los servidores rechazan el handshake con 405. fetchLatestBaileysVersion
-    // consulta el endpoint oficial en runtime.
-    let waVersion: [number, number, number] | undefined;
-    try {
-      const { version, isLatest } = await fetchLatestBaileysVersion({
-        timeout: VERSION_FETCH_TIMEOUT_MS,
-      });
-      waVersion = version;
-      logger.info({ version, isLatest }, "wa version resuelta");
-    } catch (err) {
-      logger.warn({ err }, "no se pudo fetchear la version de WA, usando default de baileys");
-    }
+    // La versión de WhatsApp Web cambia seguido; si mandamos una vieja los
+    // servidores rechazan el handshake con 405 (y como es antes del QR, el bot
+    // queda en loop de reconexión sin forma de re-parear).
+    //
+    // Fuente primaria: `client_revision` de web.whatsapp.com/sw.js, la versión
+    // que WhatsApp sirve HOY. NO usar fetchLatestBaileysVersion como primaria:
+    // lee un JSON del branch `master` de Baileys, que es la rama 7.x y ya no lo
+    // actualiza para 6.x. El 30-nov-2026 seguía devolviendo 1043857760 (la de
+    // julio) con `isLatest: true` mientras WA ya pedía 1056670190 → 11h de 405.
+    const waVersion = await this.resolveWaVersion();
 
     const sock = makeWASocket({
       auth: state,
@@ -609,6 +623,44 @@ export class WhatsAppBot {
     } catch (err) {
       logger.warn({ ids, participant, err }, "[wa] retry del chat propio fallo");
     }
+  }
+
+  /**
+   * Versión de WA Web para el handshake. Consulta las dos fuentes en paralelo
+   * y se queda con la más nueva (incluida la última que anduvo): una fuente
+   * rancia o caída no puede hacernos retroceder a una versión que da 405.
+   */
+  private async resolveWaVersion(): Promise<WaVersion | undefined> {
+    const opts = { timeout: VERSION_FETCH_TIMEOUT_MS };
+    const [web, json] = await Promise.all([
+      fetchLatestWaWebVersion(opts),
+      fetchLatestBaileysVersion(opts),
+    ]);
+
+    const candidates: WaVersion[] = [];
+    if (web.isLatest) candidates.push(web.version as WaVersion);
+    if (json.isLatest) candidates.push(json.version as WaVersion);
+    if (this.lastWaVersion) candidates.push(this.lastWaVersion);
+
+    if (candidates.length === 0) {
+      logger.warn(
+        { webErr: fetchErrorMessage(web.error), jsonErr: fetchErrorMessage(json.error) },
+        "no se pudo resolver la version de WA, usando default de baileys"
+      );
+      return undefined;
+    }
+
+    const best = candidates.reduce((a, b) => (compareWaVersion(a, b) >= 0 ? a : b));
+    this.lastWaVersion = best;
+    logger.info(
+      {
+        version: best,
+        waWeb: web.isLatest ? web.version : `error: ${fetchErrorMessage(web.error)}`,
+        baileysJson: json.isLatest ? json.version : `error: ${fetchErrorMessage(json.error)}`,
+      },
+      "wa version resuelta"
+    );
+    return best;
   }
 
   private scheduleReconnect(delayMs: number): void {
