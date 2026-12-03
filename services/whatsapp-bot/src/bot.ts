@@ -242,6 +242,12 @@ export class WhatsAppBot {
     EXISTS_MAX_ENTRIES
   );
 
+  // Historias ackeadas desde el arranque (ver ackStatusStanza). Sale en el log
+  // de cada cierre de conexión: si queda en 0 y vuelven los cortes cada 50 min,
+  // el ack dejó de alcanzar.
+  private statusAcks = 0;
+  private statusAckLoggedGen = -1;
+
   // --- Watchdog ---
   private supervisorTimer: NodeJS.Timeout | null = null;
   // Última señal de vida de la conexión: arranque, QR, open o close. NO se
@@ -431,7 +437,10 @@ export class WhatsAppBot {
         const isLoggedOut = code === DisconnectReason.loggedOut;
         const isReplaced = code === DisconnectReason.connectionReplaced;
         const msg = err?.message ?? "desconocido";
-        logger.warn({ code, isLoggedOut, isReplaced, msg }, "conexion cerrada");
+        logger.warn(
+          { code, isLoggedOut, isReplaced, msg, statusAcks: this.statusAcks },
+          "conexion cerrada"
+        );
 
         this.qrDataUrl = null;
 
@@ -489,6 +498,13 @@ export class WhatsAppBot {
       void this.handleSelfChatRetry(sock, node);
     });
 
+    // Historias de los contactos: Baileys 6.7.24 no conoce el tag `<status>` y
+    // lo deja sin ackear, lo que traba toda la cola entrante (ver ackStatusStanza).
+    sock.ws.on("CB:status", (node: BinaryNode) => {
+      if (gen !== this.generation) return;
+      void this.ackStatusStanza(sock, node);
+    });
+
     // No usamos los mensajes entrantes, pero registramos el handler para que
     // baileys no buffer-ee indefinidamente.
     sock.ev.on("messages.upsert", (m: { messages: WAMessage[] }) => {
@@ -528,6 +544,57 @@ export class WhatsAppBot {
         );
       }
     });
+  }
+
+  /**
+   * Ackea las historias (estados) de los contactos de la cuenta, sin leerlas.
+   *
+   * WhatsApp dejó de mandarlas como `<message from="status@broadcast">` y pasó
+   * a un stanza propio, `<status>`. Baileys 6.7.24 no tiene handler para ese
+   * tag: no lo ackea, y el server entrega EN ORDEN — hasta que no recibe el ack
+   * no manda nada de lo que viene atrás, ni la cola offline ni lo que llega en
+   * vivo. A los 50 min exactos corta con `stream:error` nombrando el stanza que
+   * quedó esperando (`<ack class="status" type="media|text" id=…>`), el bot
+   * reconecta, drena dos o tres stanzas y se traba en la historia siguiente.
+   *
+   * Lo que quedaba atrás eran los pedidos de reenvío de los clientes: llegaban
+   * con ~22h de atraso (dic-2026), y mientras tanto el cliente veía "Esperando
+   * este mensaje". El bot parecía sano — `ready`, /health 200, los envíos
+   * salían — porque de salida y por IQ andaba todo; estaba sordo, no mudo.
+   *
+   * Misma forma que arma Baileys 7 (`buildAckStanza`), que sí trae el handler.
+   * Solo ack, sin acuse de lectura ni descifrado: el bot es de salida y las
+   * historias no le sirven. Si se sube a Baileys 7.x esto sobra — sacarlo, o se
+   * ackea dos veces.
+   */
+  private async ackStatusStanza(sock: WASocket, node: BinaryNode): Promise<void> {
+    const { attrs } = node;
+    if (!attrs.id || !attrs.from) {
+      logger.warn({ attrs }, "[wa] status sin id/from, no se puede ackear");
+      return;
+    }
+    const ack: BinaryNode = {
+      tag: "ack",
+      attrs: { id: attrs.id, to: attrs.from, class: node.tag },
+    };
+    if (attrs.participant) ack.attrs.participant = attrs.participant;
+    if (attrs.recipient) ack.attrs.recipient = attrs.recipient;
+    if (attrs.type) ack.attrs.type = attrs.type;
+
+    try {
+      await sock.sendNode(ack);
+      this.statusAcks++;
+      // Uno por conexión a `info` como prueba de vida del fix; el resto a
+      // `debug`, que una cuenta con muchos contactos recibe cientos por día.
+      const first = this.statusAckLoggedGen !== this.generation;
+      if (first) this.statusAckLoggedGen = this.generation;
+      logger[first ? "info" : "debug"](
+        { msgId: attrs.id, type: attrs.type, total: this.statusAcks },
+        "[wa] status ackeado"
+      );
+    } catch (err) {
+      logger.warn({ msgId: attrs.id, err }, "[wa] no se pudo ackear el status");
+    }
   }
 
   /**

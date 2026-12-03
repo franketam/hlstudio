@@ -257,9 +257,13 @@ Estamos en `6.7.24` (jul-2026), pin **exacto** a propósito.
   `^6.7.24` npm resuelve a `6.17.16` → downgrade silencioso que pierde todos los
   fixes de los incidentes de arriba. Es legítima (la publicó `purpshell`,
   maintainer), no es un ataque — pero el efecto es el mismo.
-- El dist-tag `latest` apunta a **`7.0.0-rc14`**, un release candidate. No subir
-  sin un motivo concreto. El 6.x sigue mantenido: `6.7.24` y `rc14` salieron el
-  mismo día. El tag estable de esta rama es **`legacy`**.
+- El dist-tag `latest` apunta a **`7.0.1`** (la `7.0.0` estable salió el
+  1-dic-2026, la `7.0.1` el 3-dic). El tag de esta rama es **`legacy`** y sigue
+  en `6.7.24`: no hubo release 6.x desde julio, así que los cambios de protocolo
+  de WhatsApp ya solo se arreglan en 7.x (ver incidente 3-dic-2026). Es el
+  motivo concreto para planear la subida, pero con calma: es un major, y
+  `handleSelfChatRetry` y `ackStatusStanza` replican internos de 6.7.24 que hay
+  que revisar uno por uno. No subir a un `.0` recién salido en caliente.
 - El warning `Cannot find package 'link-preview-js'` es **esperable y benigno**:
   es un peer dependency *opcional* de Baileys, salta solo en mensajes con URL
   (los `confirmacion_cliente`, que llevan el link de cancelación) y el mensaje
@@ -381,6 +385,44 @@ ssh venturebyte "docker exec <bot> wget -qO- http://127.0.0.1:3001/health"
 
 Ojo: `localhost` dentro del contenedor resuelve a IPv6 y el server escucha en
 IPv4 — usar `127.0.0.1` o el health da "connection refused" y parece caído.
+
+### Incidente 3-dic-2026: "Esperando este mensaje" con el bot aparentemente sano
+
+Síntoma: Hugo reporta mensajes que llegan rotos. El bot estaba `ready`, /health
+en 200 y los envíos salían. **Estaba sordo, no mudo.**
+
+Causa: WhatsApp pasó a mandar las historias de los contactos como un stanza
+propio, `<status>`, en vez de `<message from="status@broadcast">`. Baileys
+6.7.24 no tiene handler para ese tag y no lo ackea. El server entrega en orden:
+sin ese ack no manda nada de lo que viene atrás. A los **3000 s exactos** corta
+con `stream:error` nombrando lo que quedó esperando, el bot reconecta, drena dos
+o tres stanzas y se traba en la historia siguiente. Los pedidos de reenvío de
+los clientes llegaban con **~22 h de atraso**, o sea que el mecanismo que
+arregla un "Esperando este mensaje" en segundos tardaba un día.
+
+Fix: `ackStatusStanza` en `bot.ts` escucha `CB:status` y manda el ack (misma
+forma que `buildAckStanza` de Baileys 7, que ya trae el handler). Solo ack, sin
+descifrar. **Si se sube a 7.x, sacarlo.**
+
+Cómo reconocerlo — las tres firmas juntas:
+
+```sh
+# 1. cortes cada 50 min exactos, todos con code 500 "Stream Errored (ack)"
+ssh venturebyte "docker logs <bot> 2>&1 | grep 'conexion cerrada' | tail"
+# 2. el stanza sin ackear viene nombrado en el error (acá decía class=status)
+ssh venturebyte "docker logs <bot> 2>&1 | grep 'stream errored out' | tail -3"
+# 3. TODO lo entrante (retry recibido, failed to decrypt) cae en los 2 s
+#    posteriores a un "pareado y listo", nunca en el medio
+```
+
+Si vuelve con otro `class=` en el `stream:error`, es el mismo problema con otro
+tag que Baileys no conoce: ackearlo igual. `statusAcks` sale en cada
+`conexion cerrada`; en 0 con cortes de 50 min, el ack dejó de alcanzar.
+
+Dos cosas que confunden al diagnosticar: `error in sending keep alive` a los
+~55 s de reconectar es el ping del socket **anterior** venciendo, no del nuevo;
+y `unexpected error in 'init queries'` (timeout de `fetchProps`) aparecía en
+cada conexión — ver si sigue después del fix antes de darle importancia.
 
 **TODO confirmar dirección exacta** del local con el cliente y reemplazar el placeholder `"HLstudio — Chivilcoy"` en:
 - `server/whatsapp/templates.ts` (constante `HL_DIRECCION_PLACEHOLDER`)
