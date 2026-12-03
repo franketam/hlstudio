@@ -421,8 +421,9 @@ tag que Baileys no conoce: ackearlo igual. `statusAcks` sale en cada
 
 Dos cosas que confunden al diagnosticar: `error in sending keep alive` a los
 ~55 s de reconectar es el ping del socket **anterior** venciendo, no del nuevo;
-y `unexpected error in 'init queries'` (timeout de `fetchProps`) aparecía en
-cada conexión — ver si sigue después del fix antes de darle importancia.
+y `unexpected error in 'init queries'` (timeout de `fetchProps`, a los 60 s de
+cada conexión) **sigue saliendo con el fix puesto** y la cola drena igual: es
+otra cosa, y no rompe nada visible.
 
 **TODO confirmar dirección exacta** del local con el cliente y reemplazar el placeholder `"HLstudio — Chivilcoy"` en:
 - `server/whatsapp/templates.ts` (constante `HL_DIRECCION_PLACEHOLDER`)
