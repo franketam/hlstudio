@@ -248,22 +248,30 @@ where created_at > now() - interval '7 days' and origen = 'publico'
 group by 1 order by 2 desc limit 20;
 ```
 
-## Baileys: no actualizar, y NUNCA ponerle caret al pin
+## Baileys: pin exacto, NUNCA caret
 
-Estamos en `6.7.24` (jul-2026), pin **exacto** a propósito.
+Estamos en `7.1.1` (subida desde `6.7.24` el 10-dic-2026, ver incidente
+7-dic-2026), pin **exacto** a propósito.
 
-- Existe una **`6.17.16`** publicada en **marzo de 2025**: semver mayor, 17 meses
-  más vieja. Probaron otro esquema de numeración y volvieron a 6.7.x. Con
-  `^6.7.24` npm resuelve a `6.17.16` → downgrade silencioso que pierde todos los
-  fixes de los incidentes de arriba. Es legítima (la publicó `purpshell`,
+- Existe una **`6.17.16`** publicada en **marzo de 2025**: semver mayor que la
+  6.7.x pero 17 meses más vieja. Con un rango que la incluya npm puede resolver
+  a ella → downgrade silencioso. Es legítima (la publicó `purpshell`,
   maintainer), no es un ataque — pero el efecto es el mismo.
-- El dist-tag `latest` apunta a **`7.0.1`** (la `7.0.0` estable salió el
-  1-dic-2026, la `7.0.1` el 3-dic). El tag de esta rama es **`legacy`** y sigue
-  en `6.7.24`: no hubo release 6.x desde julio, así que los cambios de protocolo
-  de WhatsApp ya solo se arreglan en 7.x (ver incidente 3-dic-2026). Es el
-  motivo concreto para planear la subida, pero con calma: es un major, y
-  `handleSelfChatRetry` y `ackStatusStanza` replican internos de 6.7.24 que hay
-  que revisar uno por uno. No subir a un `.0` recién salido en caliente.
+- La 6.x (dist-tag `legacy`) no tiene release desde julio-2026: los cambios de
+  protocolo de WhatsApp solo se arreglan en 7.x. La `7.0.2` además es release
+  de seguridad (advisories High: certificados del handshake, retry receipts).
+- **Las sesiones son compatibles en los dos sentidos** (6.7.24 ↔ 7.x, lo dice
+  la guía de migración 7.1.0): un rollback de versión no obliga a re-parear.
+  Antes de cambiar de versión, backup de `/data/auth` igual.
+- Al subir a 7.x se sacó `ackStatusStanza` (la 7.x ackea `<status>` sola). En
+  cambio `handleSelfChatRetry` **sigue haciendo falta**: el atajo de
+  `shouldIgnoreJid` en `processNode` todavía descarta los reintentos del chat
+  propio.
+- En 7.x `onWhatsApp` ya no devuelve el LID: sale de
+  `sock.signalRepository.lidMapping.getLIDForPN`.
+- No subir a una versión recién salida en caliente: leer el changelog
+  (`gh api repos/WhiskeySockets/Baileys/compare/vA...vB`). La `7.2.0` se salteó
+  porque era todo features de grupos/voip.
 - El warning `Cannot find package 'link-preview-js'` es **esperable y benigno**:
   es un peer dependency *opcional* de Baileys, salta solo en mensajes con URL
   (los `confirmacion_cliente`, que llevan el link de cancelación) y el mensaje
@@ -348,24 +356,17 @@ Tres cosas que quedaron en `bot.ts` y conviene no revertir sin entender:
   `AUTH_DIR`, como protobuf en base64. En memoria sola, cada redeploy dejaba
   trabados en "Esperando este mensaje" a los destinatarios pendientes.
   `JSON.stringify` del proto no sirve: convierte los Buffer en `{type:"Buffer"}`.
-- El reset de sesión Signal es **reactivo, no por envío**. Corría en cada
-  mensaje; mientras apuntaba al user equivocado (`session-<teléfono>.*` cuando
-  el envío resuelve a un LID) era casi un no-op y no se notaba. Al corregir el
-  target pasó a borrar la sesión en uso en cada envío, o sea negociar de cero
-  siempre — más frágil que reusar una sesión que anda. Ahora el pedido de
-  reenvío (`getMessage`) marca al contacto y recién el envío siguiente
-  renegocia. **No volver a hacerlo incondicional.**
-
-Medido en producción (4-ago-2026, dos envíos al mismo número): con sesión rancia
-el mensaje entrega a 2 dispositivos y un tercero pide reenvío (lo cubre el
-caché); tras la renegociación reactiva, 3 acuses de entrega y **cero** pedidos
-de reenvío.
+- **El bot NO borra sesiones Signal antes de enviar.** Hubo un "reset
+  reactivo" (ago-2026: el pedido de reenvío marcaba al contacto y el envío
+  siguiente borraba su sesión) y se **sacó el 10-dic-2026**: con 6.7.24 cada
+  reset dejaba al contacto sin recibir nada nunca más (incidente 7-dic). Con
+  7.x el reenvío ya renegocia bien solo (inyecta la sesión que trae el retry
+  receipt). No volver a borrar sesiones a mano en el camino de envío.
 
 **`remoteJid` en `getMessage` es el chat, no quien pide.** Cada mensaje del bot
 lleva una copia para el celular de Hugo, y si esa copia falla el pedido llega con
 el chat del cliente. Para atribuir un reenvío mirar `[wa] retry recibido`
-(`participant`/`from`, `pedidoPropio`), no contar `getMessage` por cliente. Un
-pedido propio no marca al cliente como rancio.
+(`participant`/`from`, `pedidoPropio`), no contar `getMessage` por cliente.
 
 **Ojo con el diagnóstico**: que un `getMessage` dé `cacheHit:false` NO implica
 que el bot haya fallado. WhatsApp le pide a cualquier dispositivo vinculado que
@@ -400,9 +401,8 @@ o tres stanzas y se traba en la historia siguiente. Los pedidos de reenvío de
 los clientes llegaban con **~22 h de atraso**, o sea que el mecanismo que
 arregla un "Esperando este mensaje" en segundos tardaba un día.
 
-Fix: `ackStatusStanza` en `bot.ts` escucha `CB:status` y manda el ack (misma
-forma que `buildAckStanza` de Baileys 7, que ya trae el handler). Solo ack, sin
-descifrar. **Si se sube a 7.x, sacarlo.**
+Fix: `ackStatusStanza` en `bot.ts` escuchaba `CB:status` y mandaba el ack.
+**Se sacó al subir a 7.1.1** (10-dic-2026), que trae su propio handler.
 
 Cómo reconocerlo — las tres firmas juntas:
 
@@ -416,14 +416,59 @@ ssh venturebyte "docker logs <bot> 2>&1 | grep 'stream errored out' | tail -3"
 ```
 
 Si vuelve con otro `class=` en el `stream:error`, es el mismo problema con otro
-tag que Baileys no conoce: ackearlo igual. `statusAcks` sale en cada
-`conexion cerrada`; en 0 con cortes de 50 min, el ack dejó de alcanzar.
+tag que Baileys no conoce: ackearlo con un `sock.ws.on("CB:<tag>")` (ver el
+commit `bd97073` como modelo) o subir Baileys si ya lo trae.
 
 Dos cosas que confunden al diagnosticar: `error in sending keep alive` a los
 ~55 s de reconectar es el ping del socket **anterior** venciendo, no del nuevo;
 y `unexpected error in 'init queries'` (timeout de `fetchProps`, a los 60 s de
 cada conexión) **sigue saliendo con el fix puesto** y la cola drena igual: es
 otra cosa, y no rompe nada visible.
+
+### Incidente 7-dic-2026: "no le llegó nada" (ni siquiera "Esperando")
+
+Síntoma: un cliente no recibe el mensaje, **nada**. El bot `ready`, /health 200,
+Hugo recibe todo. Desde el 7-dic a la tarde (hasta el 6-dic, 100%) fallaba un
+tercio de los envíos y subiendo: 11 de 19 recordatorios el 10-dic.
+
+Causa: WhatsApp empezó a rechazar con `bad-request` el **armado de sesiones
+Signal nuevas** desde Baileys 6.7.24 (hipótesis: exige direccionamiento LID; la
+7.x arma las sesiones en LID). Solo llegaba a quien ya tenía una sesión sana.
+Fallaban: (a) **todo cliente nuevo**, (b) cualquiera con un dispositivo nuevo
+sin sesión (alcanza con uno para que falle el envío entero), y (c) **cada
+contacto al que el reset reactivo le borró la sesión** — 26 en 8 días, entre
+ellos Leonel (barbero), que no recibió un solo aviso de turno desde el 7-dic.
+
+Fix (10-dic): se sacó el reset reactivo y se subió a Baileys 7.1.1.
+
+Cómo reconocerlo:
+
+```sh
+# app: el bot devuelve 500 bad-request solo para algunos destinatarios
+ssh venturebyte "docker logs <app> 2>&1 | grep 'bad-request' | tail"
+# bot: desde el 10-dic el fallo sale logueado con el stanza de respuesta
+ssh venturebyte "docker logs <bot> 2>&1 | grep 'sendMessage fallo' | tail -3"
+```
+
+```sql
+-- envíos que quedaron solo con la fila de email (el WA se perdió)
+select to_char(date_trunc('day', e.enviado_at at time zone 'America/Argentina/Buenos_Aires'),'DD/MM') dia,
+       e.tipo, count(*) total, count(*) - count(w.id) sin_wa
+from notificaciones_enviadas e
+left join notificaciones_enviadas w
+  on w.turno_id = e.turno_id and w.tipo = e.tipo and w.canal = 'whatsapp'
+where e.canal = 'email' and e.enviado_at > now() - interval '7 days'
+group by 1, 2 order by 1, 2;
+```
+
+**Por qué no se vio antes:** un fallo transitorio de WA **borra** la fila de
+`notificaciones_enviadas` (para reintentar) y las confirmaciones no se
+reintentan nunca — no queda rastro en la base, solo en los logs de la app. Y el
+"respaldo" por email tampoco salía: Resend respondía `API key is invalid` en el
+100% de los envíos.
+
+Ojo: `docker logs --since 7d` **no es válido** (Go no tiene `d`) y devuelve
+vacío sin error. Usar horas: `--since 168h`.
 
 **TODO confirmar dirección exacta** del local con el cliente y reemplazar el placeholder `"HLstudio — Chivilcoy"` en:
 - `server/whatsapp/templates.ts` (constante `HL_DIRECCION_PLACEHOLDER`)

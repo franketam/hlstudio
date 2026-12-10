@@ -235,11 +235,6 @@ export class WhatsAppBot {
     EXISTS_MAX_ENTRIES
   );
 
-  // Historias ackeadas desde el arranque (ver ackStatusStanza). Sale en el log
-  // de cada cierre de conexión: si queda en 0 y vuelven los cortes cada 50 min,
-  // el ack dejó de alcanzar.
-  private statusAcks = 0;
-  private statusAckLoggedGen = -1;
 
   // --- Watchdog ---
   private supervisorTimer: NodeJS.Timeout | null = null;
@@ -421,7 +416,7 @@ export class WhatsAppBot {
         const isReplaced = code === DisconnectReason.connectionReplaced;
         const msg = err?.message ?? "desconocido";
         logger.warn(
-          { code, isLoggedOut, isReplaced, msg, statusAcks: this.statusAcks },
+          { code, isLoggedOut, isReplaced, msg },
           "conexion cerrada"
         );
 
@@ -480,12 +475,10 @@ export class WhatsAppBot {
       void this.handleSelfChatRetry(sock, node);
     });
 
-    // Historias de los contactos: Baileys 6.7.24 no conoce el tag `<status>` y
-    // lo deja sin ackear, lo que traba toda la cola entrante (ver ackStatusStanza).
-    sock.ws.on("CB:status", (node: BinaryNode) => {
-      if (gen !== this.generation) return;
-      void this.ackStatusStanza(sock, node);
-    });
+    // El stanza `<status>` (historias de los contactos) lo ackea Baileys 7.x
+    // solo. En 6.7.24 no lo conocía y trababa toda la cola entrante (incidente
+    // 3-dic-2026); acá había un ack manual que se sacó al subir a 7.1.1 — con
+    // los dos se ackearía dos veces.
 
     // No usamos los mensajes entrantes, pero registramos el handler para que
     // baileys no buffer-ee indefinidamente.
@@ -529,57 +522,6 @@ export class WhatsAppBot {
   }
 
   /**
-   * Ackea las historias (estados) de los contactos de la cuenta, sin leerlas.
-   *
-   * WhatsApp dejó de mandarlas como `<message from="status@broadcast">` y pasó
-   * a un stanza propio, `<status>`. Baileys 6.7.24 no tiene handler para ese
-   * tag: no lo ackea, y el server entrega EN ORDEN — hasta que no recibe el ack
-   * no manda nada de lo que viene atrás, ni la cola offline ni lo que llega en
-   * vivo. A los 50 min exactos corta con `stream:error` nombrando el stanza que
-   * quedó esperando (`<ack class="status" type="media|text" id=…>`), el bot
-   * reconecta, drena dos o tres stanzas y se traba en la historia siguiente.
-   *
-   * Lo que quedaba atrás eran los pedidos de reenvío de los clientes: llegaban
-   * con ~22h de atraso (dic-2026), y mientras tanto el cliente veía "Esperando
-   * este mensaje". El bot parecía sano — `ready`, /health 200, los envíos
-   * salían — porque de salida y por IQ andaba todo; estaba sordo, no mudo.
-   *
-   * Misma forma que arma Baileys 7 (`buildAckStanza`), que sí trae el handler.
-   * Solo ack, sin acuse de lectura ni descifrado: el bot es de salida y las
-   * historias no le sirven. Si se sube a Baileys 7.x esto sobra — sacarlo, o se
-   * ackea dos veces.
-   */
-  private async ackStatusStanza(sock: WASocket, node: BinaryNode): Promise<void> {
-    const { attrs } = node;
-    if (!attrs.id || !attrs.from) {
-      logger.warn({ attrs }, "[wa] status sin id/from, no se puede ackear");
-      return;
-    }
-    const ack: BinaryNode = {
-      tag: "ack",
-      attrs: { id: attrs.id, to: attrs.from, class: node.tag },
-    };
-    if (attrs.participant) ack.attrs.participant = attrs.participant;
-    if (attrs.recipient) ack.attrs.recipient = attrs.recipient;
-    if (attrs.type) ack.attrs.type = attrs.type;
-
-    try {
-      await sock.sendNode(ack);
-      this.statusAcks++;
-      // Uno por conexión a `info` como prueba de vida del fix; el resto a
-      // `debug`, que una cuenta con muchos contactos recibe cientos por día.
-      const first = this.statusAckLoggedGen !== this.generation;
-      if (first) this.statusAckLoggedGen = this.generation;
-      logger[first ? "info" : "debug"](
-        { msgId: attrs.id, type: attrs.type, total: this.statusAcks },
-        "[wa] status ackeado"
-      );
-    } catch (err) {
-      logger.warn({ msgId: attrs.id, err }, "[wa] no se pudo ackear el status");
-    }
-  }
-
-  /**
    * Deja registro de cada pedido de reenvío tal como llega, antes de que
    * Baileys lo procese. Es la única forma de saber QUÉ dispositivo no pudo
    * descifrar: `getMessage` solo ve el chat, y en el chat propio ni se llama.
@@ -613,7 +555,7 @@ export class WhatsAppBot {
    * en "Esperando el mensaje" (28-oct-2026: cero acuses en 405 envíos a sí
    * mismo, ni siquiera de los que Hugo sí llegó a leer).
    *
-   * Replica `sendMessagesAgain` de Baileys 6.7.24 (no lo exporta): fuerza
+   * Versión simplificada de `sendMessagesAgain` (Baileys no lo exporta): fuerza
    * sesión nueva con el dispositivo que pidió y le re-releva el mensaje.
    */
   private async handleSelfChatRetry(sock: WASocket, node: BinaryNode): Promise<void> {
@@ -680,10 +622,10 @@ export class WhatsAppBot {
    * rancia o caída no puede hacernos retroceder a una versión que da 405.
    */
   private async resolveWaVersion(): Promise<WaVersion | undefined> {
-    const opts = { timeout: VERSION_FETCH_TIMEOUT_MS };
+    // Baileys 7 recibe un `RequestInit` de fetch: el corte va por `signal`.
     const [web, json] = await Promise.all([
-      fetchLatestWaWebVersion(opts),
-      fetchLatestBaileysVersion(opts),
+      fetchLatestWaWebVersion({ signal: AbortSignal.timeout(VERSION_FETCH_TIMEOUT_MS) }),
+      fetchLatestBaileysVersion({ signal: AbortSignal.timeout(VERSION_FETCH_TIMEOUT_MS) }),
     ]);
 
     const candidates: WaVersion[] = [];
@@ -1053,27 +995,13 @@ export class WhatsAppBot {
     }
     let jid = `${digits}@s.whatsapp.net`;
 
-    // Los users bajo los que puede estar guardada la sesión Signal de este
-    // contacto. Arranca con el teléfono y suma lo que resuelva onWhatsApp.
-    const sessionUsers = new Set<string>([digits]);
-
-    // Validar/normalizar contra WhatsApp: devuelve el JID canónico y, si aplica,
-    // el LID (direccionamiento nuevo, sospechoso del bug "Waiting for this
-    // message"). Best-effort: si falla, seguimos con el JID construido a mano.
+    // Validar/normalizar contra WhatsApp: devuelve el JID canónico.
+    // Best-effort: si falla, seguimos con el JID construido a mano.
     try {
       const results = await this.sock.onWhatsApp(jid);
       const hit = results?.[0];
       if (hit?.exists) {
-        logger.info(
-          { to: digits, canonical: hit.jid, lid: hit.lid ?? null },
-          "[wa] onWhatsApp resuelto"
-        );
         if (typeof hit.jid === "string" && hit.jid) jid = hit.jid;
-        // `lid` viene tipado como `unknown` en baileys 6.7.24.
-        if (typeof hit.lid === "string" && hit.lid) {
-          const lidUser = jidDecode(hit.lid)?.user;
-          if (lidUser) sessionUsers.add(lidUser);
-        }
       } else {
         logger.warn({ to: digits }, "[wa] onWhatsApp: numero sin cuenta de WhatsApp o sin resultado");
       }
@@ -1081,18 +1009,24 @@ export class WhatsAppBot {
       logger.warn({ to: digits, err }, "[wa] onWhatsApp fallo, uso JID construido");
     }
 
-    // El JID con el que realmente vamos a enviar es el que manda: si es un LID,
-    // la sesión está bajo el LID y borrar la del teléfono no hacía nada.
-    const jidUser = jidDecode(jid)?.user;
-    if (jidUser) sessionUsers.add(jidUser);
+    // En 7.x `onWhatsApp` ya no trae el LID: sale del store de mapeos. Solo
+    // para el log — se envía al JID de teléfono y Baileys resuelve el LID solo
+    // (las sesiones nuevas se arman en formato LID, que es lo que WhatsApp
+    // exige desde el 7-dic-2026; en 6.7.24 eso daba `bad-request`).
+    let lid: string | null = null;
+    try {
+      lid = await this.sock.signalRepository.lidMapping.getLIDForPN(jid);
+    } catch {
+      // diagnóstico, no bloquea el envío
+    }
+    logger.info({ to: digits, jid, lid }, "[wa] destinatario resuelto");
 
     // NO se borra la sesión Signal antes de enviar. Hubo un "reset reactivo"
     // acá (ago-2026): si el contacto había pedido reenvío, se borraba su sesión
-    // para renegociar de cero. Desde el 7-dic-2026 WhatsApp rechaza con
-    // `bad-request` el armado de sesiones nuevas desde Baileys 6.7.24, así que
-    // cada reset dejaba a ese contacto sin poder recibir NADA, para siempre
-    // (Leonel, el barbero, quedó así: 0 avisos desde ese día). Una sesión rancia
-    // se arregla sola con el pedido de reenvío, que cubre el caché persistido.
+    // para renegociar de cero. Con 6.7.24, desde el 7-dic-2026, armar una
+    // sesión nueva daba `bad-request`, así que cada reset dejaba a ese contacto
+    // sin recibir NADA (Leonel, el barbero: 0 avisos desde ese día). Una sesión
+    // rancia se arregla con el pedido de reenvío, que cubre el caché persistido.
 
     try {
       const res = await this.sock.sendMessage(jid, { text });
@@ -1111,7 +1045,7 @@ export class WhatsAppBot {
         {
           to: digits,
           jid,
-          sessionUsers: [...sessionUsers],
+          lid,
           error: err instanceof Error ? err.message : String(err),
           statusCode: boom?.output?.statusCode,
           data: boom?.data,
