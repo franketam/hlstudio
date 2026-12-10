@@ -223,13 +223,6 @@ export class WhatsAppBot {
     MSG_RETRY_MAX_ENTRIES
   );
 
-  // Users (teléfono o LID) cuya sesión Signal dio evidencia de estar rancia,
-  // porque pidieron reenvío de un mensaje nuestro. Se limpia su sesión en el
-  // próximo envío y se los saca del set. En memoria a propósito: tras un
-  // restart el mecanismo se re-arma solo con el primer pedido de reenvío, y el
-  // caché persistido cubre ese mensaje mientras tanto.
-  private readonly staleSessions = new Set<string>();
-
   // Resultado de `onWhatsApp` por número, para el endpoint /exists. Sin caché,
   // una oleada de reservas se traduce 1:1 en consultas al directorio de
   // WhatsApp desde una cuenta no oficial, que es justo como te ganás un ban.
@@ -360,20 +353,11 @@ export class WhatsAppBot {
         const id = key?.id;
         const found = id ? this.sentMessages.get(id) : undefined;
         // Si nos llaman acá es porque el destinatario no pudo descifrar y pidió
-        // reenvío: señal directa del problema "Waiting for this message". Es
-        // también la ÚNICA evidencia confiable de que la sesión con ese
-        // contacto quedó rancia, así que la anotamos para limpiarla en el
-        // próximo envío (ver sendText).
+        // reenvío: señal directa del problema "Waiting for this message".
         //
-        // `remoteJid` es el CHAT, no quien pide. Si pide un dispositivo de la
-        // propia cuenta (la copia que le llega a Hugo de cada mensaje), la
-        // sesión con el cliente no tiene nada que ver: marcarla borraba
-        // sesiones sanas en más de la mitad de los envíos (nov-2026).
+        // `remoteJid` es el CHAT, no quien pide: si pide un dispositivo de la
+        // propia cuenta (la copia que le llega a Hugo), es `pedidoPropio`.
         const pedidoPropio = this.isSelfJid(key?.participant ?? undefined);
-        const staleUser = pedidoPropio
-          ? undefined
-          : jidDecode(key?.remoteJid ?? undefined)?.user;
-        if (staleUser) this.staleSessions.add(staleUser);
         logger.info(
           {
             msgId: id,
@@ -381,7 +365,6 @@ export class WhatsAppBot {
             participant: key?.participant,
             pedidoPropio,
             cacheHit: Boolean(found),
-            marcadoRancio: Boolean(staleUser),
           },
           "[wa] retry: getMessage solicitado"
         );
@@ -454,7 +437,6 @@ export class WhatsAppBot {
           this.sentMessages.clear();
           this.sentCacheLoaded = false;
           this.selfJids = [];
-          this.staleSessions.clear();
           this.msgRetryCounterCache.flushAll();
           try {
             await rm(this.authDir, { recursive: true, force: true });
@@ -1104,21 +1086,13 @@ export class WhatsAppBot {
     const jidUser = jidDecode(jid)?.user;
     if (jidUser) sessionUsers.add(jidUser);
 
-    // Limpiar la sesión SOLO si hay evidencia de que quedó rancia (el contacto
-    // pidió reenvío de algún mensaje nuestro).
-    //
-    // Antes esto corría en CADA envío. Mientras apuntaba al user equivocado era
-    // casi un no-op y no se notaba; al corregir el target (3-ago-2026) pasó a
-    // borrar de verdad la sesión en uso, con lo cual cada mensaje arrancaba una
-    // negociación nueva desde cero — más frágil que reusar una sesión que ya
-    // funciona, y el destinatario veía "Esperando este mensaje" hasta que el
-    // reenvío lo resolvía.
-    const stale = [...sessionUsers].filter((u) => this.staleSessions.has(u));
-    if (stale.length > 0) {
-      await this.resetSession([...sessionUsers]);
-      for (const u of sessionUsers) this.staleSessions.delete(u);
-      logger.info({ to: digits, stale }, "[wa] sesión rancia, renegocia en este envío");
-    }
+    // NO se borra la sesión Signal antes de enviar. Hubo un "reset reactivo"
+    // acá (ago-2026): si el contacto había pedido reenvío, se borraba su sesión
+    // para renegociar de cero. Desde el 7-dic-2026 WhatsApp rechaza con
+    // `bad-request` el armado de sesiones nuevas desde Baileys 6.7.24, así que
+    // cada reset dejaba a ese contacto sin poder recibir NADA, para siempre
+    // (Leonel, el barbero, quedó así: 0 avisos desde ese día). Una sesión rancia
+    // se arregla sola con el pedido de reenvío, que cubre el caché persistido.
 
     try {
       const res = await this.sock.sendMessage(jid, { text });
@@ -1129,6 +1103,22 @@ export class WhatsAppBot {
       logger.info({ jid, msgId: id }, "[wa] sendMessage enviado");
       return { ok: true, messageId: id ?? null };
     } catch (err) {
+      // Los errores de IQ de Baileys son Boom con el stanza de respuesta en
+      // `data`: dice QUÉ consulta rechazó el server (usync, prekeys, …). Sin
+      // esto el único rastro era un "bad-request" pelado en los logs de la app.
+      const boom = err as Partial<Boom> & { data?: unknown };
+      logger.warn(
+        {
+          to: digits,
+          jid,
+          sessionUsers: [...sessionUsers],
+          error: err instanceof Error ? err.message : String(err),
+          statusCode: boom?.output?.statusCode,
+          data: boom?.data,
+          stack: err instanceof Error ? err.stack : undefined,
+        },
+        "[wa] sendMessage fallo"
+      );
       return {
         ok: false,
         error: err instanceof Error ? err.message : String(err),
