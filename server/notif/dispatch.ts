@@ -17,9 +17,9 @@
  * Server-only. No importar desde Client Components.
  */
 
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
-import { notificacionesEnviadas } from "@/db/schema";
+import { notificacionesEnviadas, notificacionesFallidas } from "@/db/schema";
 import * as schema from "@/db/schema";
 import { sendEmail, type SendEmailInput } from "@/server/email/client";
 import { sendWhatsApp, type SendWaResult } from "@/server/whatsapp/client";
@@ -220,10 +220,14 @@ async function dispatchUnoCanal(
         err instanceof Error ? err.message : err
       );
     }
+    await limpiarFallida(db, input, canal);
     return { ok: true, canal, providerId };
   }
 
   if (sendErr.permanente) {
+    // El error permanente queda en la fila de `notificaciones_enviadas`; si
+    // venía de fallos transitorios, ese rastro ya no hace falta.
+    await limpiarFallida(db, input, canal);
     try {
       await db
         .update(notificacionesEnviadas)
@@ -254,12 +258,69 @@ async function dispatchUnoCanal(
       err instanceof Error ? err.message : err
     );
   }
+  // Al borrar el lock no queda nada en `notificaciones_enviadas`: el rastro y
+  // el contador de intentos van a `notificaciones_fallidas`.
+  await registrarFallida(db, input, canal, sendErr.detail);
   return {
     ok: false,
     canal,
     code: "send_failed_transitorio",
     detail: sendErr.detail,
   };
+}
+
+/**
+ * Suma un intento fallido (transitorio) para (turno, tipo, canal). Best-effort:
+ * si la tabla no está (deploy antes que la migración) o la base falla, solo
+ * loguea — nunca rompe el envío.
+ */
+async function registrarFallida(
+  db: Db,
+  input: DispatchInput,
+  canal: Canal,
+  detail: string
+): Promise<void> {
+  try {
+    await db
+      .insert(notificacionesFallidas)
+      .values({ turnoId: input.turnoId, tipo: input.tipo, canal, ultimoError: detail })
+      .onConflictDoUpdate({
+        target: [
+          notificacionesFallidas.turnoId,
+          notificacionesFallidas.tipo,
+          notificacionesFallidas.canal,
+        ],
+        set: {
+          intentos: sql`${notificacionesFallidas.intentos} + 1`,
+          ultimoIntentoAt: sql`now()`,
+          ultimoError: detail,
+        },
+      });
+  } catch (err) {
+    console.warn(
+      `[notif] no se pudo registrar el fallo (${input.tipo}, ${canal}, ${input.turnoId}):`,
+      err instanceof Error ? err.message : err
+    );
+  }
+}
+
+async function limpiarFallida(db: Db, input: DispatchInput, canal: Canal): Promise<void> {
+  try {
+    await db
+      .delete(notificacionesFallidas)
+      .where(
+        and(
+          eq(notificacionesFallidas.turnoId, input.turnoId),
+          eq(notificacionesFallidas.tipo, input.tipo),
+          eq(notificacionesFallidas.canal, canal)
+        )
+      );
+  } catch (err) {
+    console.warn(
+      `[notif] no se pudo limpiar el registro de fallo (${input.tipo}, ${canal}, ${input.turnoId}):`,
+      err instanceof Error ? err.message : err
+    );
+  }
 }
 
 /**

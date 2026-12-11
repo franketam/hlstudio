@@ -416,6 +416,45 @@ export const notificacionesEnviadas = pgTable(
   })
 );
 
+/**
+ * Envíos que fallaron con error TRANSITORIO (bot caído, `bad-request`, etc.).
+ *
+ * En `notificaciones_enviadas` un fallo transitorio borra la fila para poder
+ * reintentar, así que ahí no queda rastro. Esta tabla es el rastro y el
+ * contador: el barrido de reintentos (`server/notif/reintentos.ts`) la usa para
+ * espaciar los intentos y cortar a los N. Un envío que después sale bien borra
+ * su fila de acá.
+ *
+ * Incidente 7-dic-2026: las confirmaciones nunca se reintentaban y fallaron
+ * durante días sin que se viera en la base.
+ */
+export const notificacionesFallidas = pgTable(
+  "notificaciones_fallidas",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    turnoId: uuid("turno_id")
+      .notNull()
+      .references(() => turnos.id, { onDelete: "cascade" }),
+    tipo: text("tipo").notNull(),
+    canal: text("canal").notNull(),
+    intentos: integer("intentos").notNull().default(1),
+    primerFalloAt: timestamp("primer_fallo_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    ultimoIntentoAt: timestamp("ultimo_intento_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    ultimoError: text("ultimo_error"),
+  },
+  (t) => ({
+    turnoTipoCanalUnique: uniqueIndex("notif_fallidas_turno_tipo_canal_unique").on(
+      t.turnoId,
+      t.tipo,
+      t.canal
+    ),
+  })
+);
+
 // ---------- Tipos derivados ----------
 
 export type Barbero = typeof barberos.$inferSelect;

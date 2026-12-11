@@ -463,9 +463,10 @@ group by 1, 2 order by 1, 2;
 
 **Por qué no se vio antes:** un fallo transitorio de WA **borra** la fila de
 `notificaciones_enviadas` (para reintentar) y las confirmaciones no se
-reintentan nunca — no queda rastro en la base, solo en los logs de la app. Y el
-"respaldo" por email tampoco salía: Resend respondía `API key is invalid` en el
-100% de los envíos.
+reintentaban nunca — no quedaba rastro en la base, solo en los logs de la app.
+Y el "respaldo" por email tampoco salía: Resend respondía `API key is invalid`
+en el 100% de los envíos. Desde el 11-dic hay reintento y rastro (ver
+"Reintento de confirmaciones" abajo).
 
 Ojo: `docker logs --since 7d` **no es válido** (Go no tiene `d`) y devuelve
 vacío sin error. Usar horas: `--since 168h`.
@@ -528,3 +529,35 @@ Alternativa si no se usa Scheduled Tasks: container sidecar `node:22-alpine` con
 - `msg: "envio fallo transitorio"` → se reintenta en el próximo barrido (el lock se libera)
 
 **Exit codes**: `0` OK, `1` errores transitorios (cron retomará), `2` fatal (DB/env caído).
+
+## Reintento de confirmaciones (dic-2026)
+
+La confirmación de turno (cliente y barbero) se manda una sola vez, al
+reservar. El mismo cron de recordatorios corre después
+`reintentarConfirmaciones` (`server/notif/reintentos.ts`): turno `confirmado`,
+futuro, creado hace entre 2 min y 7 días, sin fila de WhatsApp para
+`confirmacion_cliente`/`confirmacion_barbero` y con teléfono usable → reenvía
+solo lo que falta (el claim atómico impide el doble envío).
+
+- **Rastro + contador**: `notificaciones_fallidas` (migración 0008). La escribe
+  `dispatch.ts` en **todo** fallo transitorio de cualquier canal y tipo (también
+  recordatorios), y borra la fila cuando ese envío sale bien. Si un envío "no
+  llegó", mirar acá primero.
+- **Espaciado**: 10 min, 30 min, 1 h, 3 h, 6 h entre intentos; al 6º fallo
+  (~11 h) se deja de intentar y se loguea `AGOTADO`. Sin tope, un número que
+  falla siempre se consultaría cada 10 min durante días — ban.
+- **Máx. 20 reenvíos por barrido**, los turnos más próximos primero: tras una
+  caída larga no sale una ráfaga de golpe.
+- La lógica de la confirmación vive en `server/email/confirmacion-core.ts`
+  (sin `server-only`, la importa el cron); `send-confirmacion.ts` es el wrapper
+  de la app.
+
+```sql
+-- ¿qué está fallando ahora?
+select f.tipo, f.canal, f.intentos, f.ultimo_intento_at, left(f.ultimo_error, 80), c.nombre
+from notificaciones_fallidas f join turnos t on t.id = f.turno_id
+join clientes c on c.id = t.cliente_id order by f.ultimo_intento_at desc limit 20;
+```
+
+Logs del cron: `reintento de confirmacion: enviado|fallo|AGOTADO…` y
+`resumen reintento confirmaciones` (candidatos, enEspera, agotados, enviados…).

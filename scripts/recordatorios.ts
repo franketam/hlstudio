@@ -1,6 +1,9 @@
 /**
  * Barrido de recordatorios. Hoy solo corre T-3h.
  *
+ * Además reintenta las confirmaciones de turno por WhatsApp que fallaron
+ * (`server/notif/reintentos.ts`), con espaciado y tope de intentos.
+ *
  * El recordatorio del día antes (T-24h) fue DESACTIVADO a pedido del cliente
  * (jul-2026): el bot ya no avisa el día anterior, únicamente ~3h antes del turno.
  * La maquinaria del T-24h (template, ventana, tipo) queda en el código por si se
@@ -38,6 +41,7 @@ import {
   type ProcesarResultado,
 } from "@/server/email/send-recordatorio";
 import type { RecordatorioTipo } from "@/server/email/templates/recordatorio-cliente";
+import { reintentarConfirmaciones } from "@/server/notif/reintentos";
 
 // Cargar .env.local manualmente (corre fuera de Next).
 const envPath = path.resolve(process.cwd(), ".env.local");
@@ -269,6 +273,25 @@ async function main(): Promise<number> {
       totales.errorsPermanentes += c.errorsPermanentes;
       totales.errorsTransitorios += c.errorsTransitorios;
       totales.errorsInternos += c.errorsInternos;
+    }
+
+    // Confirmaciones de turno por WhatsApp que no salieron (se mandan una sola
+    // vez al reservar; sin esto, un fallo transitorio las perdía para siempre).
+    // Corre aunque se haya pedido --tipo=3h: es parte del barrido periódico.
+    try {
+      const r = await reintentarConfirmaciones(db, new Date(), {
+        appUrl,
+        dryRun: args.dryRun,
+        log,
+      });
+      log("info", "resumen reintento confirmaciones", r);
+      if (r.fallidos > 0) totales.errorsTransitorios += r.fallidos;
+    } catch (err) {
+      // Que un problema acá no tape los recordatorios, que ya salieron.
+      totales.errorsInternos++;
+      log("error", "reintento de confirmaciones: excepcion", {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   } catch (err) {
     log("error", "excepcion fatal", {

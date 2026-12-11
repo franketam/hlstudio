@@ -57,6 +57,13 @@
       "when": 1786725615938,
       "tag": "0007_marvelous_marvel_zombies",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796990740426,
+      "tag": "0008_sturdy_penance",
+      "breakpoints": true
     }
   ]
 }
